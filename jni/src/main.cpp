@@ -111,6 +111,7 @@ static std::string get_hidden_path(const char* seed) {
     char serial[128] = {0};
     Hidden::SystemPropertyGet(oxorany("ro.serialno"), serial);
     std::string s = serial;
+    s += g_aid;                                   // per-install, device pe unique
     if (s.empty()) s = oxorany("global_fallback");
 
     unsigned int hash = 0x811C9DC5;
