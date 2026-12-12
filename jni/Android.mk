@@ -94,7 +94,7 @@ include $(BUILD_EXECUTABLE)
 include $(CLEAR_VARS)
 LOCAL_MODULE := launcher
 LOCAL_SRC_FILES := src/compat/launcher.c
-LOCAL_CPPFLAGS := -Oz -fPIE
+LOCAL_CFLAGS := -Oz -fPIE
 LOCAL_LDFLAGS := -pie -Wl,--gc-sections -Wl,--strip-all -Wl,--build-id=none
 LOCAL_LDLIBS := -lc
 include $(BUILD_EXECUTABLE)
