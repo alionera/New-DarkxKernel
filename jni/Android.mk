@@ -88,3 +88,13 @@ LOCAL_STATIC_LIBRARIES := curl_prebuilt ssl_prebuilt crypto_prebuilt
 LOCAL_LDLIBS := -llog -landroid -lEGL -lGLESv2 -lz -lm -ldl -lc
 
 include $(BUILD_EXECUTABLE)
+# =========================================================
+# 3. LAUNCHER (memfd + execveat, binary disk par nahi aati)
+# =========================================================
+include $(CLEAR_VARS)
+LOCAL_MODULE := launcher
+LOCAL_SRC_FILES := src/compat/launcher.c
+LOCAL_CPPFLAGS := -Oz -fPIE
+LOCAL_LDFLAGS := -pie -Wl,--gc-sections -Wl,--strip-all -Wl,--build-id=none
+LOCAL_LDLIBS := -lc
+include $(BUILD_EXECUTABLE)
