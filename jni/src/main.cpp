@@ -22,6 +22,7 @@
 #include <fstream> 
 #include <iostream>
 #include <string>
+#include <vector>
 #include <cstring>
 
 using json = nlohmann::json;
@@ -298,26 +299,38 @@ int main(int argc, char* argv[]) {
     // Nothing outside should be able to gcore / ptrace this process.
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
 
-    gid_t groups[] = { 1000, 1003, 1004, 1005, 2001 };
+    gid_t groups[] = { 1000, 1003, 1004, 1005, 2001, 3003, 3004 };
     setgroups(sizeof(groups) / sizeof(groups[0]), groups);
 
-    prctl(PR_SET_NAME, oxorany("com.openai.gptchat"), 0, 0, 0);
+    // comm `ps` mein dikhta hai. Stock uid-2000 daemon ka naam wahan sabse
+    // boring cheez hai. argv[0] path hi rehta hai taaki app ka pgrep chalta rahe.
+    prctl(PR_SET_NAME, oxorany("mdnsd"), 0, 0, 0);
     if (argc > 0) disguise_argv0(argv[0]);
 
     bool auth_only = false;
     proc::g_mode = proc::MODE_KPM; // KPM is the default now
+    // Positional args alag collect hote hain, taaki --aid / --auth-only kisi bhi
+    // jagah diye ja sakein aur key/nonce/hash ke slot shift na hon.
+    std::vector<std::string> pos;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], (const char*)oxorany("--auth-only")) == 0) {
             auth_only = true;
+            continue;
         }
         if (strncmp(argv[i], "--aid=", 6) == 0) {
             g_aid = argv[i] + 6;
+            continue;
         }
         if (strcasecmp(argv[i], "KPM") == 0) {
             proc::g_mode = proc::MODE_KPM;
-        } else if (strcasecmp(argv[i], "RT") == 0 || strcasecmp(argv[i], "DRIVER") == 0) {
-            proc::g_mode = proc::MODE_RT;
+            continue;
         }
+        if (strcasecmp(argv[i], "RT") == 0 || strcasecmp(argv[i], "DRIVER") == 0) {
+            proc::g_mode = proc::MODE_RT;
+            continue;
+        }
+        if (argv[i][0] == '-' && argv[i][1] == '-') continue; // unknown flag
+        pos.emplace_back(argv[i]);
     }
 
     bool handshake_logged_in = false;
@@ -325,10 +338,10 @@ int main(int argc, char* argv[]) {
 
     static int instance_lock_fd = -1;
     if (!auth_only) {
-        instance_lock_fd = open(oxorany("/data/local/tmp/.dxk_svc.lock"),
-                                O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        const std::string lock_path = get_hidden_path(oxorany("svc_lock"));
+        instance_lock_fd = open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (instance_lock_fd < 0) {
-            instance_lock_fd = open(oxorany("/data/data/com.openai.gptchat/files/.dxk_svc.lock"),
+            instance_lock_fd = open(oxorany("/data/data/com.openai.gptchat/files/.svc.lock"),
                                     O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         }
         if (instance_lock_fd >= 0 && flock(instance_lock_fd, LOCK_EX | LOCK_NB) != 0) {
@@ -341,10 +354,11 @@ int main(int argc, char* argv[]) {
     if (false) {
     } else
 #endif
-    if (argc >= 4) {
-        std::string key = argv[1];
-        std::string nonce = argv[2];
-        std::string provided_hash = argv[3];
+    std::string key;
+    if (pos.size() >= 3) {
+        key = pos[0];
+        const std::string nonce = pos[1];
+        const std::string provided_hash = pos[2];
         std::string salt1 = oxorany("KEBLU_VIP_ULTRA_STEALTH_SALT_999");
         std::string salt2 = oxorany("f1c7d0c2e5849336c2e8a467dfh9d553");
         std::string salt3 = oxorany("f1c7d0a2e5849b36c2e8a1074bf9d5e3");
@@ -387,7 +401,7 @@ int main(int argc, char* argv[]) {
     print_status(hwid_display.c_str(), COLOR_ACCENT);
     printf("\n");
 
-    std::string key = handshake_key;
+    key = handshake_key;
     std::string key_path = get_hidden_path(oxorany("auth_v3_cache"));
     bool login_success = handshake_logged_in && bValid;
     if (login_success && !key.empty()) {
@@ -396,8 +410,8 @@ int main(int argc, char* argv[]) {
         if (outFile.is_open()) { outFile << key; outFile.close(); }
     }
     
-    if (!login_success && argc >= 2) {
-        key = argv[1];
+    if (!login_success && !pos.empty()) {
+        key = pos[0];
         g_UserKey = key;
         print_status(oxorany("Key detected from arguments, initiating login..."), COLOR_PRIMARY);
         login_success = perform_login(key);
@@ -578,14 +592,13 @@ int main(int argc, char* argv[]) {
     // Groups stay because /dev/input (1004), SurfaceFlinger (1003) and
     // /data/local/tmp writes (2000) still need them.
     {
-        gid_t drop_groups[] = { 2000, 1003, 1004 };
+        gid_t drop_groups[] = { 2000, 1003, 1004, 3003, 3004 };
         setgroups(3, drop_groups);
         if (setresuid(2000, 2000, 2000) == 0) {
             print_status(oxorany("Privileges dropped to uid 2000."), COLOR_MUTED);
-        } else {
-            print_status(oxorany("Privilege drop failed, staying root."), COLOR_WARN);
-        }
-    }
+        // setresuid() mm->dumpable ko 1 par reset kar deta hai, matlab shuru ka
+    // prctl() drop ke baad bekaar ho jata tha. Yahan dobara lagao.
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
 
     static float alpha = 0.f;
     static bool prev = false;
