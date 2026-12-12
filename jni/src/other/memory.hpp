@@ -1,3 +1,5 @@
+// jni/src/other/memory.hpp
+// KPM-first memory layer. Steady state touches NO procfs.
 #pragma once
 
 #include <cstdint>
@@ -14,17 +16,18 @@
 #include "../includes/Memory/KernelTools.h"
 
 namespace proc {
-    enum MemoryMode {
-        MODE_RT = 0,
-        MODE_KPM = 1
-    };
+    enum MemoryMode { MODE_RT = 0, MODE_KPM = 1 };
 
     inline int pid = -1;
     inline uint64_t lib = 0;
     inline int fd = -1;
     inline int pm = -1;
     inline bool use_driver = false;
-    inline MemoryMode g_mode = MODE_RT;
+    inline MemoryMode g_mode = MODE_KPM;
+
+    // is_loaded() costs three syscalls. Probe once, cache the answer.
+    inline bool kpm_probed = false;
+    inline bool kpm_ready = false;
 }
 
 namespace sys {
@@ -99,6 +102,13 @@ namespace sys {
     }
 }
 
+static inline uintptr_t hexval(char c) {
+    if (c >= '0' && c <= '9') return (uintptr_t)(c - '0');
+    if (c >= 'a' && c <= 'f') return (uintptr_t)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (uintptr_t)(c - 'A' + 10);
+    return 0;
+}
+
 struct linux_dirent64 {
     uint64_t d_ino;
     int64_t d_off;
@@ -142,13 +152,10 @@ public:
     float mode = 1.0f;
 
     inline bool is_loaded() {
-        // Test 1: CALLFUNC_1 test hook (returns >= 0 if ditpro KPM hook is active)
         long ret1 = sys::proxy_syscall(__NR_syscall_, __FLAGS, (long)"test", __CALLFUNC_1, 0, 0, 0);
         if (ret1 >= 0) return true;
-        // Test 2: get_pid of "init" (returns PID 1 if active)
         long ret2 = sys::proxy_syscall(__NR_syscall_, __FLAGS, (long)"init", __PROCPID, 0, 0, 0);
         if (ret2 > 0) return true;
-        // Test 3: Legacy ping fallback
         long ret3 = sys::proxy_syscall(__NR_syscall_, 0x40000001, 0, 0, 0, 0, 0);
         return (ret3 == 616);
     }
@@ -163,10 +170,8 @@ public:
     inline bool read(uintptr_t addr, void *buffer, size_t size) {
         if (this->pid <= 0 || addr < 0x1000 || size == 0 || buffer == nullptr) return false;
 #ifdef __LP64__
-        addr = addr % 0x10000000000ULL; // Strip ARM64 PAC/TBI tags
+        addr = addr % 0x10000000000ULL;
 #endif
-
-        // Primary: ditPro KPM exact protocol
         Ditpro_uct_kpm ptr;
         ptr.addr = addr;
         ptr.buffer = buffer;
@@ -176,7 +181,6 @@ public:
         long ret = sys::proxy_syscall(__NR_syscall_, __FLAGS, (long)&ptr, __READMEM, 0, 0, 0);
         if (ret == 0) return true;
 
-        // Fallback: SafeKpmOp protocol
         SafeKpmOp op;
         op.addr = addr;
         op.buffer = buffer;
@@ -190,8 +194,6 @@ public:
 #ifdef __LP64__
         addr = addr % 0x10000000000ULL;
 #endif
-
-        // Primary: ditPro KPM exact protocol
         Ditpro_uct_kpm ptr;
         ptr.addr = addr;
         ptr.buffer = buffer;
@@ -201,7 +203,6 @@ public:
         long ret = sys::proxy_syscall(__NR_syscall_, __FLAGS, (long)&ptr, __WRITEMEM, 0, 0, 0);
         if (ret == 0) return true;
 
-        // Fallback: SafeKpmOp protocol
         SafeKpmOp op;
         op.addr = addr;
         op.buffer = buffer;
@@ -217,66 +218,120 @@ public:
         return (int)sys::proxy_syscall(__NR_syscall_, 0x401, (long)name, 0, 0, 0, 0);
     }
 
+    // Was fopen(). libc open/fopen are exactly what an anti-cheat hooks, so this
+    // now goes through the raw syscall gadget like everything else.
     inline uintptr_t get_module_base(const char *name) {
         if (!name || this->pid <= 0) return 0;
+
         char filename[64];
-        char line[1024];
-        snprintf(filename, sizeof(filename), "/proc/%d/maps", this->pid);
-        FILE *fp = fopen(filename, "r");
-        if (fp) {
-            while (fgets(line, sizeof(line), fp)) {
-                if (strstr(line, name)) {
-                    uintptr_t addr = (uintptr_t)strtoul(line, NULL, 16);
-                    if (addr == 0x8000) addr = 0;
-                    fclose(fp);
-                    return addr;
+        if (snprintf(filename, sizeof(filename), "/proc/%d/maps", this->pid) <= 0) return 0;
+
+        int fd = sys::openat(AT_FDCWD, filename, O_RDONLY);
+        if (fd < 0) return 0;
+
+        static char buf[16384];
+        size_t tr = 0;
+        uintptr_t base = 0;
+
+        while (base == 0) {
+            long nr = sys::read(fd, buf + tr, sizeof(buf) - tr - 1);
+            if (nr <= 0) break;
+            tr += (size_t)nr;
+            buf[tr] = '\0';
+
+            char *ls = buf;
+            char *keep = nullptr;
+            while (true) {
+                char *le = ls;
+                while (*le && *le != '\n') le++;
+                if (!*le) { keep = ls; break; }
+                *le = '\0';
+
+                uintptr_t st = 0, en = 0;
+                char *p = ls;
+                while (*p && *p != '-') { st = st * 16 + hexval(*p); p++; }
+                if (*p != '-') { ls = le + 1; continue; }
+                p++;
+                while (*p && *p != ' ') { en = en * 16 + hexval(*p); p++; }
+                while (*p == ' ') p++;
+
+                // r-xp only, sane size, and the name must actually appear
+                if (p[0] == 'r' && p[3] == 'p' && en > st && (en - st) < 0x8000000 &&
+                    strstr(ls, name) != nullptr) {
+                    base = st;
+                    break;
                 }
+                ls = le + 1;
             }
-            fclose(fp);
+            if (base) break;
+
+            if (keep) {
+                size_t rem = tr - (size_t)(keep - buf);
+                memmove(buf, keep, rem);
+                tr = rem;
+            } else {
+                tr = 0;
+            }
         }
-        return 0;
+        sys::close(fd);
+        return base;
     }
 };
 
 inline proKpm g_kpm;
 
-// Pure RT Driver & KPM Memory Engine (Zero detected /proc/[pid]/mem or vm_readv fallbacks)
+// True only when KPM mode is selected AND the module answered once.
+inline bool kpm_available() {
+    if (proc::g_mode != proc::MODE_KPM) return false;
+    if (!proc::kpm_probed) {
+        proc::kpm_probed = true;
+        proc::kpm_ready = g_kpm.is_loaded();
+    }
+    return proc::kpm_ready;
+}
+
+inline bool driver_available() {
+    return proc::use_driver && driver::fd > 0;
+}
+
+// No /proc/[pid]/mem fallback on purpose: nothing ever read from that fd, so
+// opening it was pure leak. KPM, then driver, else false.
 inline bool mem_read(uint64_t a, void* b, size_t l) {
     if (proc::pid <= 0 || a < 0x1000 || l == 0 || b == nullptr) return false;
-    if (proc::g_mode == proc::MODE_KPM) {
-        return g_kpm.read(a, b, l);
-    } else {
-        if (proc::use_driver && driver::fd > 0) return driver::read(a, b, l);
-        return false;
-    }
+    if (proc::g_mode == proc::MODE_KPM) return g_kpm.read(a, b, l);
+    if (driver_available()) return driver::read(a, b, l);
+    return false;
 }
 
 inline bool mem_write(uint64_t a, const void* b, size_t l) {
     if (proc::pid <= 0 || a == 0 || l == 0 || b == nullptr) return false;
-    if (proc::g_mode == proc::MODE_KPM) {
-        return g_kpm.write(a, const_cast<void*>(b), l);
-    } else {
-        if (proc::use_driver && driver::fd > 0) return driver::write(a, const_cast<void*>(b), l);
-        return false;
-    }
+    if (proc::g_mode == proc::MODE_KPM) return g_kpm.write(a, const_cast<void*>(b), l);
+    if (driver_available()) return driver::write(a, const_cast<void*>(b), l);
+    return false;
 }
 
 template<typename T> inline T rpm(uint64_t a) { T v{}; mem_read(a, &v, sizeof(T)); return v; }
 template<typename T> inline bool wpm(uint64_t a, const T& d) { return mem_write(a, &d, sizeof(T)); }
 
-// oxorany() hands back a pointer into the temporary object's own buffer. That
-// buffer dies at the end of the full-expression, so storing the pointer in a
-// variable and reading it on a later statement is a dangling read (it silently
-// broke /proc scanning and module lookup). Always copy or measure it inside a
-// call, as these helpers do.
+// oxorany() returns a pointer into a temporary buffer that dies at the end of
+// the full-expression. Always copy or measure inside the call.
 static inline int oxo_copy(char* dst, int at, const char* src) {
     while (*src) dst[at++] = *src++;
     return at;
 }
 
 inline int get_pid() {
+    // KPM knows how to resolve a package name in-kernel: no /proc walk at all.
+    if (kpm_available()) {
+        static const std::string n1 = oxorany("com.dts.freefiremax");
+        static const std::string n2 = oxorany("com.dts.freefireth");
+        static const std::string n3 = oxorany("com.dts.freefir");
+        int p = g_kpm.get_pid(n1.c_str());
+        if (p <= 0) p = g_kpm.get_pid(n2.c_str());
+        if (p <= 0) p = g_kpm.get_pid(n3.c_str());
+        if (p > 0) return p;
+    }
 
-    // Proc scan: matches com.dts.freefiremax, com.dts.freefireth, etc.
     int pfd = sys::openat(AT_FDCWD, oxorany("/proc"), O_RDONLY | O_DIRECTORY);
     if (pfd < 0) return -1;
     char buf[4096];
@@ -322,6 +377,19 @@ inline int get_pid() {
 
 inline uint64_t get_lib() {
     if (proc::pid <= 0) return 0;
+
+    // KPM: in-kernel module base, maps never opened.
+    if (proc::g_mode == proc::MODE_KPM) {
+        uintptr_t b = g_kpm.get_module_base(oxorany("libil2cpp.so"));
+        if (b > 0x1000) return b;
+    }
+    // Driver: same, through the driver's own lookup.
+    if (driver_available()) {
+        uintptr_t b = driver::get_module_base(oxorany("libil2cpp.so"));
+        if (b > 0x1000) return b;
+    }
+
+    // Last resort only: one-shot maps read over raw syscalls.
     char mp[64]; int ps = 0;
     ps = oxo_copy(mp, ps, oxorany("/proc/"));
     int pid = proc::pid; char pds[16]; int pl = 0; int tm = pid;
@@ -329,12 +397,7 @@ inline uint64_t get_lib() {
     for (int i = pl - 1; i >= 0; i--) mp[ps++] = pds[i];
     ps = oxo_copy(mp, ps, oxorany("/maps")); mp[ps] = '\0';
     int mfd = sys::openat(AT_FDCWD, mp, O_RDONLY);
-    if (mfd < 0) mfd = open(mp, O_RDONLY);
-    if (mfd < 0) {
-        uintptr_t dbase = driver::get_module_base(oxorany("libil2cpp.so"));
-        if (dbase > 0x1000) return dbase;
-        return 0;
-    }
+    if (mfd < 0) return 0;
     char buf[8192]; long tr = 0; uint64_t bs = 0;
     while (true) {
         long nr = sys::read(mfd, buf + tr, sizeof(buf) - tr - 1);
@@ -344,13 +407,11 @@ inline uint64_t get_lib() {
             if (*le == '\0') break; *le = '\0';
             uint64_t st = 0, en = 0; char* pt = ls;
             while (*pt && ((*pt >= '0' && *pt <= '9') || (*pt >= 'a' && *pt <= 'f') || (*pt >= 'A' && *pt <= 'F'))) {
-                uint64_t v = (*pt <= '9') ? (*pt - '0') : ((*pt >= 'a') ? (*pt - 'a' + 10) : (*pt - 'A' + 10));
-                st = st * 16 + v; pt++;
+                st = st * 16 + hexval(*pt); pt++;
             }
             if (*pt != '-') goto nl; pt++;
             while (*pt && ((*pt >= '0' && *pt <= '9') || (*pt >= 'a' && *pt <= 'f') || (*pt >= 'A' && *pt <= 'F'))) {
-                uint64_t v = (*pt <= '9') ? (*pt - '0') : ((*pt >= 'a') ? (*pt - 'a' + 10) : (*pt - 'A' + 10));
-                en = en * 16 + v; pt++;
+                en = en * 16 + hexval(*pt); pt++;
             }
             while (*pt == ' ') pt++;
             if (pt[0] == 'r' && pt[3] == 'p') {
@@ -375,6 +436,8 @@ inline uint64_t get_lib() {
     return bs;
 }
 
+// KPM and driver both need no fd. Opening /proc/[pid]/mem here was the single
+// most visible thing the engine did, and nothing ever read from it.
 inline void init_mem() {
     if (proc::pid <= 0) return;
 
@@ -382,55 +445,60 @@ inline void init_mem() {
     if (proc::pm >= 0) sys::close(proc::pm);
     proc::fd = -1; proc::pm = -1;
 
+    if (proc::g_mode == proc::MODE_KPM) return;
+    if (driver_available()) return;
+
     char path[128];
     snprintf(path, sizeof(path), oxorany("/proc/%d/mem"), proc::pid);
     proc::fd = sys::openat(AT_FDCWD, path, O_RDONLY);
-    if (proc::fd < 0) proc::fd = open(path, O_RDONLY);
 }
 
+// Liveness probe: reading a byte out of the game beats stat()ing its /proc dir.
 inline bool is_pid_alive(int pid) {
     if (pid <= 0) return false;
+
+    if (proc::lib > 0x1000 && proc::g_mode == proc::MODE_KPM) {
+        uint32_t probe = 0;
+        if (g_kpm.read(proc::lib, &probe, sizeof(probe))) return true;
+    }
+    if (proc::lib > 0x1000 && driver_available()) {
+        uint32_t probe = 0;
+        if (driver::read(proc::lib, &probe, sizeof(probe))) return true;
+    }
+
     char path[64];
     snprintf(path, sizeof(path), oxorany("/proc/%d"), pid);
     int pfd = sys::openat(AT_FDCWD, path, O_RDONLY | O_DIRECTORY);
-    if (pfd >= 0) {
-        sys::close(pfd);
-        return true;
-    }
+    if (pfd >= 0) { sys::close(pfd); return true; }
     return false;
 }
 
 namespace game {
     inline int tick = 0, fail_count = 0, check_tick = 0;
+
     inline bool valid() {
         if (proc::pid <= 0) {
-            // get_pid() walks /proc and opens every cmdline. This runs from the
-            // 60fps render loop, so only rescan at a sane cadence while the
-            // game is not running instead of hammering the filesystem.
             static auto last_pid_scan = std::chrono::steady_clock::time_point{};
             const auto scan_now = std::chrono::steady_clock::now();
-            if (std::chrono::duration_cast<std::chrono::milliseconds>(scan_now - last_pid_scan).count() < 500)
+            // With KPM the lookup is a single syscall, so the 500 ms throttle only
+            // needs to apply to the /proc walk fallback.
+            if (!kpm_available() &&
+                std::chrono::duration_cast<std::chrono::milliseconds>(scan_now - last_pid_scan).count() < 500)
                 return false;
             last_pid_scan = scan_now;
 
             proc::pid = get_pid();
             if (proc::pid <= 0) return false;
-            if (proc::g_mode == proc::MODE_RT && proc::use_driver) {
-                driver::initialize(proc::pid);
-            } else if (proc::g_mode == proc::MODE_KPM) {
-                g_kpm.attach(proc::pid);
-            }
+            if (proc::g_mode == proc::MODE_KPM) g_kpm.attach(proc::pid);
+            else if (proc::use_driver) driver::initialize(proc::pid);
         }
 
         if (proc::lib == 0) {
             proc::lib = get_lib();
             if (proc::lib != 0) {
                 init_mem();
-                if (proc::g_mode == proc::MODE_RT && proc::use_driver) {
-                    driver::initialize(proc::pid);
-                } else if (proc::g_mode == proc::MODE_KPM) {
-                    g_kpm.attach(proc::pid);
-                }
+                if (proc::g_mode == proc::MODE_KPM) g_kpm.attach(proc::pid);
+                else if (proc::use_driver) driver::initialize(proc::pid);
             }
             return false;
         }
@@ -445,9 +513,15 @@ namespace game {
         }
         return true;
     }
-    inline void check_lib(uint64_t pm) {
-        check_tick = 0;
-        fail_count = 0;
+
+    inline void check_lib(uint64_t pm) { check_tick = 0; fail_count = 0; }
+
+    inline void init() {
+        proc::pid = get_pid();
+        if (proc::pid > 0) {
+            if (proc::g_mode == proc::MODE_KPM) g_kpm.attach(proc::pid);
+            proc::lib = get_lib();
+            if (proc::lib != 0) init_mem();
+        }
     }
-    inline void init() { proc::pid = get_pid(); if (proc::pid > 0) { proc::lib = get_lib(); if (proc::lib != 0) init_mem(); } }
 }
