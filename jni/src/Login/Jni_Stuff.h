@@ -91,7 +91,9 @@ namespace Tools {
     }
 
     inline bool verifyHost(const std::string& url) {
-        return (url.find(oxorany("kebluuu.vipsite.in")) != std::string::npos);
+        // Substring match tha, to kebluuu.vipsite.in.evil.com bhi pass ho jata.
+        static const std::string expected = oxorany("kebluuu.vipsite.in");
+        return extractHost(url) == expected;
     }
 
     inline std::string getGameName() {
