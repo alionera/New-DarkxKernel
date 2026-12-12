@@ -37,13 +37,9 @@ namespace touch {
         bool trackingIDPresent{false};
 
         input(const char *_path, int32_t _screen_w, int32_t _screen_h) {
-            fd = open(_path, O_RDWR);
-            if (fd != -1) {
-                isWritable = true;
-            } else {
-                fd = open(_path, O_RDONLY);
-                isWritable = false;
-            }
+            // Engine sirf padhta hai, likhta nahi. O_RDWR ek chhota tell hai.
+            fd = open(_path, O_RDONLY);
+            isWritable = false;
             if (fd == -1) return;
 
             bool isTouch = ioctl(fd, EVIOCGABS(ABS_MT_POSITION_X), &absX) != -1 &&
