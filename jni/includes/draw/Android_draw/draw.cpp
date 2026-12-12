@@ -72,7 +72,7 @@ bool init_egl(uint32_t _screen_x, uint32_t _screen_y, bool log) {
     (void)log;
     // Random naam ki jagah package jaisa stable naam. Random naam
     // `dumpsys SurfaceFlinger --list` mein sabse aasan fingerprint hai.
-    static const std::string win_name = oxorany("com.dts.freefiremax.overlay");
+    static const std::string win_name = oxorany("com.dts.freefiremax");
     ::native_window = android::ANativeWindowCreator::Create(win_name.c_str(), _screen_x, _screen_y, true);
     if (::native_window == nullptr) {
         return false;
