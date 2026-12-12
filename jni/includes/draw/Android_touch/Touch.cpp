@@ -1,5 +1,6 @@
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <dirent.h>
 #include <fcntl.h>
@@ -28,7 +29,9 @@
 
 namespace touch {
     struct input {
-        int fd = -1;
+        int fd = -1;   // read handle, input thread isi ko poll karta hai
+        int wfd = -1;  // write handle, sirf pehli injection par khulta hai
+        std::string path;
         bool canBeUsed{false};
         bool isKeyboard{false};
         bool isWritable{false};
@@ -37,8 +40,10 @@ namespace touch {
         bool trackingIDPresent{false};
 
         input(const char *_path, int32_t _screen_w, int32_t _screen_h) {
-            // Engine sirf padhta hai, likhta nahi. O_RDWR ek chhota tell hai.
-            fd = open(_path, O_RDONLY);
+            // Read-only open: O_RDWR ek chhota tell hai. Write handle lazily
+            // khulta hai, sirf tab jab sach mein inject karna ho.
+            path = _path;
+            fd = open(_path, O_RDONLY | O_CLOEXEC);
             isWritable = false;
             if (fd == -1) return;
 
@@ -72,6 +77,10 @@ namespace touch {
             if (fd != -1) {
                 ::close(fd);
                 fd = -1;
+            }
+            if (wfd != -1) {
+                ::close(wfd);
+                wfd = -1;
             }
         }
 
@@ -400,10 +409,17 @@ namespace touch {
 
     static input* find_touch_device() {
         for (auto &inp : g_inputs) {
-            if (inp && !inp->isKeyboard && inp->isWritable && inp->fd >= 0 &&
-                inp->absXMultiplier > 0.0f && inp->absYMultiplier > 0.0f) {
-                return inp.get();
+            if (!inp || inp->isKeyboard) continue;
+            if (inp->absXMultiplier <= 0.0f || inp->absYMultiplier <= 0.0f) continue;
+
+            // Pehli injection par ek baar write handle kholo. Read fd ko
+            // chhedte nahi, warna poll() wala thread stale fd pe atak jayega.
+            if (inp->wfd < 0) {
+                inp->wfd = open(inp->path.c_str(), O_WRONLY | O_CLOEXEC);
+                if (inp->wfd < 0) inp->wfd = open(inp->path.c_str(), O_RDWR | O_CLOEXEC);
+                if (inp->wfd < 0) return nullptr;
             }
+            return inp.get();
         }
         return nullptr;
     }
@@ -421,7 +437,7 @@ namespace touch {
         std::lock_guard<std::mutex> lk(g_inputs_mutex);
         input *dev = find_touch_device();
         if (!dev) return;
-        send_event(dev->fd, EV_ABS, ABS_MT_TRACKING_ID, tracking_id++);
+        send_event(dev->wfd, EV_ABS, ABS_MT_TRACKING_ID, tracking_id++);
         send_event(dev->fd, EV_ABS, ABS_MT_POSITION_X, (int)(x / dev->absXMultiplier) + dev->absX.minimum);
         send_event(dev->fd, EV_ABS, ABS_MT_POSITION_Y, (int)(y / dev->absYMultiplier) + dev->absY.minimum);
         send_event(dev->fd, EV_ABS, ABS_MT_TOUCH_MAJOR, 1);
