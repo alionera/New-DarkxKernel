@@ -3,9 +3,6 @@
 #include "ui/Icon.h"
 #include "fonts/FontAwesome6_solid.h"
 #include <chrono>
-#include <string>
-#include "protect/oxorany.h"
-#include "protect/oxorany_include.h"
 
 EGLDisplay display = EGL_NO_DISPLAY;
 EGLConfig config;
@@ -70,10 +67,16 @@ bool initGUI_draw(uint32_t _screen_x, uint32_t _screen_y, bool log) {
 
 bool init_egl(uint32_t _screen_x, uint32_t _screen_y, bool log) {
     (void)log;
-    // Random naam ki jagah package jaisa stable naam. Random naam
-    // `dumpsys SurfaceFlinger --list` mein sabse aasan fingerprint hai.
-    static const std::string win_name = oxorany("com.dts.freefiremax");
-    ::native_window = android::ANativeWindowCreator::Create(win_name.c_str(), _screen_x, _screen_y, true);
+    // Generate a random name for the overlay
+    char randomName[16];
+    const char charset[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    srand((unsigned int)time(NULL));
+    for (int i = 0; i < 12; i++) {
+        randomName[i] = charset[rand() % (sizeof(charset) - 1)];
+    }
+    randomName[12] = '\0';
+
+    ::native_window = android::ANativeWindowCreator::Create(randomName, _screen_x, _screen_y, true);
     if (::native_window == nullptr) {
         return false;
     }

@@ -91,11 +91,7 @@ namespace Tools {
     }
 
     inline bool verifyHost(const std::string& url) {
-        static const std::string expected = oxorany("kebluuu.vipsite.in");
-        std::string h = extractHost(url);
-        const size_t c = h.find(':');
-        if (c != std::string::npos) h.erase(c);
-        return h == expected;
+        return (url.find(oxorany("kebluuu.vipsite.in")) != std::string::npos);
     }
 
     inline std::string getGameName() {
@@ -155,7 +151,6 @@ extern std::string g_Seller;
 extern bool bValid;
 extern std::string g_encrypted_offsets_json;
 extern time_t g_server_timestamp;
-extern std::string g_aid;   // --aid=<android_id>, loader se aata hai
 
 using namespace std;
 using json = nlohmann::json;
@@ -196,14 +191,8 @@ inline std::string get_device_hwid() {
     std::lock_guard<std::mutex> lk(hwid_mutex);
     if (!cached_hwid.empty()) return cached_hwid;
 
-    // 1. Pehle loader se aaya hua android_id use karo. Koi fork nahi.
-    if (!g_aid.empty() && g_aid != oxorany("null")) {
-        cached_hwid = g_aid;
-        return cached_hwid;
-    }
-
-    // 2. Fallback: platform se poochho. Yeh sh + settings fork karta hai.
-    FILE *fp = popen(oxorany("settings get secure android_id 2>/dev/null"), "r");
+    // 1. Match APK Settings.Secure.ANDROID_ID exactly so single-device keys work seamlessly
+    FILE *fp = popen("settings get secure android_id 2>/dev/null", "r");
     if (fp) {
         char aid[128] = {0};
         if (fgets(aid, sizeof(aid), fp) != nullptr) {
@@ -211,7 +200,7 @@ inline std::string get_device_hwid() {
             while (!s.empty() && (s.back() == '\r' || s.back() == '\n' || s.back() == ' ')) s.pop_back();
             while (!s.empty() && (s.front() == ' ')) s.erase(s.begin());
             pclose(fp);
-            if (!s.empty() && s != oxorany("null")) {
+            if (!s.empty() && s != "null") {
                 cached_hwid = s;
                 return cached_hwid;
             }
@@ -287,12 +276,9 @@ static inline std::string Login(const char *user_key) {
 
         curl_easy_setopt(curl, CURLOPT_URL, api_url.c_str());
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, formData.c_str());
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-        curl_easy_setopt(curl, CURLOPT_CAPATH, "/system/etc/security/cacerts/");
-        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 30L);
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteMemoryCallback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&chunk);
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
@@ -447,12 +433,9 @@ inline bool SendHeartbeat(const char* user_key) {
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
         curl_easy_setopt(curl, CURLOPT_URL, api_url.c_str());
         curl_easy_setopt(curl, CURLOPT_POSTFIELDS, formData.c_str());
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L);
-        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L);
-        curl_easy_setopt(curl, CURLOPT_CAPATH, "/system/etc/security/cacerts/");
-        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
+        curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, 10L);
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 5L);
         curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, WriteMemoryCallback);
         curl_easy_setopt(curl, CURLOPT_WRITEDATA, (void *)&chunk);
 
